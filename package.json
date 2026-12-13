@@ -1,0 +1,10 @@
+{
+  "name": "replylane",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.24.0",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "dev": "vite dev --port 5197"
+  }
+}

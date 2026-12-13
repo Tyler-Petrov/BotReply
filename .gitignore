@@ -1,0 +1,15 @@
+node_modules/
+.svelte-kit/
+.wrangler/
+.vercel/
+.dev.vars*
+.env*
+!.env.example
+.dev-server.*
+dist/
+build/
+coverage/
+playwright-report/
+test-results/
+*.sqlite*
+.local/
