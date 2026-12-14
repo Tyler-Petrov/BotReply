@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { resolve } from '$app/paths';
   import '../style.css';
-  import { untrack } from 'svelte';
+  import { untrack, onMount } from 'svelte';
+  import { clerk } from '$lib/clerk';
   import {
     Workflow,
     Plus,
@@ -33,6 +35,7 @@
   import { post } from '$lib/client';
   import Phone from '$lib/Phone.svelte';
   import Instagram from '$lib/Instagram.svelte';
+  import Messenger from '$lib/Messenger.svelte';
   import Modal from '$lib/Modal.svelte';
   import Trigger from '$lib/Trigger.svelte';
   import CardEditor from '$lib/CardEditor.svelte';
@@ -47,6 +50,10 @@
   let flow = $derived(item?.draft);
   let setup = $derived(model.setup);
   let report = $derived(model.report);
+  let facebook = $derived(!!setup.facebook);
+  let channel = $derived(facebook ? 'Messenger' : 'Instagram');
+  let account = $derived(facebook ? 'Facebook Page' : 'Instagram');
+  let handle = $derived(setup.username ? (facebook ? '' : '@') + setup.username : '');
   let modal = $state(''),
     problem = $state(''),
     busy = $state(false),
@@ -59,17 +66,74 @@
   let preview = $derived(flow && { ...flow, greeting });
   let timeout: ReturnType<typeof setTimeout>;
   let pending: Promise<boolean> | undefined;
-  const dialogs: Record<string, string> = {
+  let dialogs: Record<string, string> = $derived({
     name: 'Rename automation',
     trigger: 'Edit trigger',
     card: 'Edit card',
-    preview: 'DM preview',
-    setup: 'Connect Instagram',
+    preview: facebook ? 'Messenger preview' : 'DM preview',
+    setup: 'Connect ' + account,
     publish: 'Set Live',
     remove: 'Remove automation?',
     version: 'Published reply',
     test: 'Publish for testing'
-  };
+  });
+  let signingOut = false;
+  let accountName = $state('');
+  onMount(() => {
+    if (!setup.clerkKey) return;
+    const query = new URLSearchParams(location.search);
+    const result = query.get(facebook ? 'facebook' : 'instagram');
+    if (result) {
+      show('setup');
+      const messages: Record<string, string> = {
+        expired: 'This connection link expired. Start again.',
+        selection: facebook
+          ? 'Choose exactly one business Facebook Page and try again.'
+          : 'Choose exactly one Instagram professional account and try again.',
+        cancelled: 'Connection cancelled. Your drafts are safe.',
+        conflict: facebook
+          ? 'That Page is already connected or differs from your original Page.'
+          : 'That account is already connected or differs from your original account.',
+        failed: facebook
+          ? 'Facebook could not connect. Allow Page messaging access and try again.'
+          : 'Instagram could not connect. Allow message access and try again.'
+      };
+      problem = messages[result] ?? '';
+      history.replaceState(history.state, '', facebook ? '/?channel=facebook' : '/');
+    }
+    let unsubscribe: (() => void) | undefined;
+    let disposed = false;
+    clerk(setup.clerkKey)
+      .then((client) => {
+        if (disposed) return;
+        const id = client.user?.id;
+        accountName = client.user?.primaryEmailAddress?.emailAddress ?? '';
+        unsubscribe = client.addListener(({ user }) => {
+          if (!signingOut && (!user || user.id !== id)) location.replace('/signin');
+        });
+      })
+      .catch(() => {
+        problem = 'Could not refresh your session. Reload to sign in again.';
+      });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  });
+  async function signOut() {
+    if (!(await flush())) return;
+    signingOut = true;
+    try {
+      await (await clerk(setup.clerkKey)).signOut({ redirectUrl: '/signin' });
+    } catch {
+      signingOut = false;
+      problem = 'Could not sign out. Check your connection and try again.';
+    }
+  }
+  async function switchTo(next: 'instagram' | 'facebook') {
+    if ((next === 'facebook') === facebook || busy || !(await flush())) return;
+    location.assign(next === 'facebook' ? '/?channel=facebook' : '/');
+  }
   function show(name = '') {
     modal = name;
     problem = '';
@@ -152,6 +216,10 @@
       e.returnValue = true;
     }
   }
+  const channels = [
+    { id: 'instagram', label: 'Instagram', icon: Instagram },
+    { id: 'facebook', label: 'Messenger', icon: Messenger }
+  ] as const;
   const nav = [
     { id: 'list', label: 'Automations', icon: Workflow },
     { id: 'inbox', label: 'Test inbox', icon: Inbox },
@@ -170,6 +238,26 @@
     <i></i>{status(a, setup.ready)}
   </span>
 {/snippet}
+{#snippet logo()}
+  <span class={facebook ? 'fb' : 'ig'}>
+    {#if facebook}<Messenger />{:else}<Instagram />{/if}
+  </span>
+{/snippet}
+{#snippet switcher(compact = false)}
+  <div class={['channels', { compact }]} role="group" aria-label="Channel">
+    {#each channels as c (c.id)}
+      <button
+        aria-pressed={(c.id === 'facebook') === facebook}
+        aria-label={compact ? c.label : undefined}
+        title={compact ? c.label : undefined}
+        disabled={busy}
+        onclick={() => switchTo(c.id)}
+      >
+        <c.icon />{#if !compact}{c.label}{/if}
+      </button>
+    {/each}
+  </div>
+{/snippet}
 {#snippet alerts()}
   {#if problem}<div role="alert">{problem}</div>{/if}
 {/snippet}
@@ -178,8 +266,9 @@
     ></button>{/if}
   <aside class={{ shown: menu }}>
     <button class="brand" onclick={() => go('list')}>
-      <img width="36" height="36" src="/favicon.svg" alt="" />Replylane
+      <img width="36" height="36" src="/favicon.svg" alt="" />BotReply
     </button>
+    {@render switcher()}
     <nav>
       {#each nav as entry (entry.id)}
         <button
@@ -217,13 +306,19 @@
     </div>
     <div class="sidefoot">
       <button class="connection" onclick={() => show('setup')}>
-        <span class="ig"><Instagram /></span><span class="truncate">
-          <strong>{setup.username ? '@' + setup.username : 'Instagram'}</strong><small>
+        {@render logo()}<span class="truncate">
+          <strong>{handle || account}</strong><small>
             {setup.ready ? 'Connected' : setup.username ? 'Finish setup' : 'Connect'}
           </small>
         </span><ChevronRight />
       </button>
-      {#if setup.hosted}<form method="post" action="/signout">
+      {#if setup.multi}
+        {#if accountName}<small class="truncate block px-2" title={accountName}>
+            {accountName}
+          </small>{/if}
+        <a class="px-2 text-xs" href={resolve('/privacy')} data-sveltekit-reload>Privacy &amp; data</a>
+        <button class="subtle" onclick={signOut}><LogOut />Sign out</button>
+      {:else if setup.hosted}<form method="post" action="/signout">
           <button class="subtle"><LogOut />Sign out</button>
         </form>{/if}
     </div>
@@ -269,13 +364,17 @@
         </div>
       {:else}
         <h1>{nav.find((x) => x.id === section)?.label}</h1>
-        {#if section === 'list'}<button
-            class="primary ml-auto"
-            disabled={busy}
-            onclick={() => run('create')}
-          >
-            <Plus />New automation
-          </button>{/if}
+        <div class="ml-auto flex items-center gap-2">
+          <span class="mobile">{@render switcher(true)}</span>
+          {#if section === 'list'}<button
+              class="primary"
+              aria-label="New automation"
+              disabled={busy}
+              onclick={() => run('create')}
+            >
+              <Plus /><span>New<span class="hidden min-[460px]:inline"> automation</span></span>
+            </button>{/if}
+        </div>
       {/if}
     </header>
     {#if !modal}{@render alerts()}{/if}
@@ -300,8 +399,8 @@
             <div class="connector"><ArrowDown /></div>
             <section class="panel message">
               <div class="sectiontitle">
-                <span class="ig"><Instagram /></span>
-                <h2>Instagram message</h2>
+                {@render logo()}
+                <h2>{channel} message</h2>
               </div>
               <label class="greeting">
                 Greeting
@@ -313,7 +412,7 @@
                   oninput={(e) => typing(e.currentTarget.value)}
                   placeholder="Write a welcome message…"></textarea>
                 {#if greetingTooLong(greeting)}<span role="alert">
-                    Shorten the greeting. Instagram allows 1,000 bytes, and emoji use several bytes each.
+                    Shorten the greeting. Keep it under 1,000 bytes. Emoji use several bytes each.
                   </span>{/if}
               </label>
               <div class="sectiontitle galleryhead">
@@ -354,7 +453,7 @@
         </main>
         <section class="preview">
           <div class="previewtitle">
-            <Smartphone />DM preview<button
+            <Smartphone />{dialogs.preview}<button
               class="icon"
               aria-label="Expand preview"
               onclick={() => show('preview')}
@@ -432,6 +531,7 @@
       <main class="page">
         <TestInbox
           username={setup.username}
+          {channel}
           hasVersion={model.items.some((x) => x.active && !x.account)}
           hasLive={model.items.some((x) => x.active && x.account)}
         />
@@ -450,8 +550,8 @@
           </section>
         </div>
         <p>
-          Only Instagram replies count here. Sent means Instagram returned a message ID for each part.
-          Clicks include repeat visits and automated link previews.
+          Only {channel} replies count here. Sent means {facebook ? 'Meta' : 'Instagram'} returned a message
+          ID for each part. Clicks include repeat visits and automated link previews.
         </p>
         <section class="panel stack">
           <h2>Recent replies</h2>
@@ -469,7 +569,7 @@
               </div>{/each}
           </section>{/if}
         <button class="secondary self-start" onclick={() => show('setup')}>
-          Check Instagram connection
+          Check {account} connection
         </button>
       </main>
     {/if}
@@ -484,7 +584,7 @@
     {#if modal === 'setup'}
       <Setup {setup} {busy} {run} />
     {:else if item && flow && preview}
-      {#if modal === 'trigger'}<Trigger {flow} apply={save} {busy} />
+      {#if modal === 'trigger'}<Trigger {flow} apply={save} {busy} stories={!facebook} />
       {:else if modal === 'name'}
         <form
           class="stack"
@@ -521,20 +621,19 @@
       {:else if modal === 'publish'}
         {#if setup.ready}
           <p>
-            Turn on “{flow.name}” for @{setup.username}? This will automatically reply to real messages {flow.daily
-              ? 'once per person every 24 hours'
-              : 'every time the rule matches'}.
+            Turn on “{flow.name}” for {handle} on {channel}? This will automatically reply to real
+            messages {flow.daily ? 'once per person every 24 hours' : 'every time the rule matches'}.
           </p>
           <button class="primary" disabled={busy} onclick={() => run('publish')}>
             <Check />Confirm Set Live
           </button>
         {:else}
           <p>
-            Connect your Instagram account to send real replies. Your draft is safe to try in the test
-            inbox.
+            Connect your {facebook ? 'Facebook Page' : 'Instagram account'} to send real replies. Your draft
+            is safe to try in the test inbox.
           </p>
           {#if setup.hosted}<button class="primary" onclick={() => show('setup')}>
-              Connect Instagram
+              Connect {account}
             </button>{/if}
           <button class="secondary" onclick={() => go('inbox')}>Open test inbox</button>
           {#if !item.account}<details>

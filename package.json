@@ -1,5 +1,5 @@
 {
-  "name": "replylane",
+  "name": "botreply",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -31,6 +31,8 @@
     "wrangler": "^4.173.1"
   },
   "dependencies": {
+    "@clerk/backend": "^3.39.0",
+    "@clerk/shared": "^4.53.3",
     "@fontsource-variable/inter": "^5.3.2",
     "@fontsource-variable/manrope": "^5.3.2",
     "@lucide/svelte": "^1.91.0",

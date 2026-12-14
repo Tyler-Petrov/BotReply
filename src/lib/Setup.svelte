@@ -15,6 +15,8 @@
     replace = $state(false),
     copied = $state(''),
     waiting = $state(false);
+  let facebook = $derived(!!setup.facebook);
+  let handle = $derived(setup.username ? (facebook ? '' : '@') + setup.username : '');
   async function connect(e: SubmitEvent) {
     e.preventDefault();
     if (await run('connect', { token, secret })) {
@@ -32,17 +34,138 @@
 {#if !setup.hosted}
   <h3>Try your reply here first</h3>
   <p>
-    This local workspace can’t send Instagram messages. Use the test inbox to try your drafts for free.
+    This local workspace can’t send {facebook ? 'Messenger' : 'Instagram'} messages. Use the test inbox to
+    try your drafts for free.
   </p>
   <details>
     <summary>How to connect your own account</summary>
     <p>
-      Run <code>pnpm release</code> from your copy of Replylane and sign in to Cloudflare. Open the secure
-      site it creates, sign in and select Connect Instagram. The hosted workspace starts with a fresh example.
+      Run <code>pnpm release</code> from your copy of BotReply and sign in to Cloudflare. Open the secure
+      site it creates, sign in and select Connect {facebook ? 'Facebook Page' : 'Instagram'}. The hosted
+      workspace starts with a fresh example.
     </p>
     <p>
-      You’ll need a Business or Creator account. The wizard will guide you through Meta’s app setup,
+      {facebook
+        ? 'You’ll need a Facebook Page you manage.'
+        : 'You’ll need a Business or Creator account.'} The wizard will guide you through Meta’s app setup,
       callback and subscription.
+    </p>
+  </details>
+{:else if setup.multi}
+  {#if !setup.oauthEnabled}
+    <h3>{facebook ? 'Facebook Page' : 'Instagram'} connections are coming soon</h3>
+    <p>
+      You can build and test your replies now. We’ll keep them as drafts until you connect and choose Set
+      Live.
+    </p>
+  {:else}
+    {#if setup.ready}
+      <h3>{handle} is connected</h3>
+      <p>Choose Set Live in the editor to turn on a reply. Pause it there at any time.</p>
+    {:else if setup.subscribed && !setup.problem && (setup.expires ?? 0) > Date.now()}
+      <h3>One last check for {handle}</h3>
+      <p>
+        {facebook
+          ? `Message ${handle} on Messenger from a different Facebook account.`
+          : `Send a DM to ${handle} from a different Instagram account.`} We’ll check that it arrives without
+        sending a reply. {#if !setup.publicAccess}Use a sender with a role on the Meta app during private
+          testing.{/if}
+      </p>
+      <button
+        class="primary"
+        disabled={busy}
+        onclick={async () => {
+          await run('read');
+          waiting = true;
+        }}
+      >
+        Check for my DM
+      </button>
+      {#if waiting}<p>
+          {facebook
+            ? 'Still waiting. Check that BotReply has messaging access for your Page.'
+            : 'Still waiting. Check that Instagram allows connected tools to access messages.'}
+        </p>{/if}
+    {:else}
+      {#if !setup.publicAccess}
+        <p>
+          {facebook ? 'Facebook Page' : 'Instagram'} connection is in private testing for Meta app team members.
+          Everyone can use the test inbox.
+        </p>
+      {/if}
+      {#if facebook}
+        <h3>{setup.username ? 'Reconnect ' + handle : 'Link your Facebook Page'}</h3>
+        <p>
+          Sign in with Facebook and choose one business Facebook Page. We use Page messaging access to
+          receive and reply to Messenger conversations. Replies stay off until you choose Set Live.
+        </p>
+      {:else}
+        <h3>{setup.username ? 'Reconnect ' + handle : 'Link your professional account'}</h3>
+        <p>
+          Sign in with Instagram or Facebook. Choose your business portfolio and one professional
+          Instagram account. We use profile access to identify your account and message access to receive
+          and reply to DMs. Replies stay off until you choose Set Live.
+        </p>
+      {/if}
+    {/if}
+    {#snippet oauth()}
+      <form
+        method="post"
+        action={facebook ? '/facebook/start' : '/instagram/start'}
+        data-sveltekit-reload
+      >
+        <button class="primary w-full" disabled={busy}>
+          {setup.username ? 'Reconnect' : 'Continue with'}
+          {facebook ? 'Facebook' : 'Instagram'}
+        </button>
+      </form>
+    {/snippet}
+    {#if setup.subscribed && !setup.problem && (setup.expires ?? 0) > Date.now()}
+      <details>
+        <summary>Connection details</summary>
+        <p>Last verified message · {setup.last ? new Date(setup.last).toLocaleString() : 'None yet'}</p>
+        {@render oauth()}
+      </details>
+    {:else}
+      {@render oauth()}
+    {/if}
+  {/if}
+{:else if facebook && (!setup.username || replace)}
+  <h3>1 of 4 · Add your Facebook Page</h3>
+  <p>Use a Facebook Page you manage. Messenger replies go out as the Page.</p>
+  <ol>
+    <li>
+      Open <a href="https://developers.facebook.com/apps/" target="_blank" rel="noreferrer">
+        Meta for Developers <ExternalLink />
+      </a>. Create a business app and add the Messenger use case.
+    </li>
+    <li>
+      Under Messenger API settings, add your Page and select <strong>Generate token</strong>.
+    </li>
+    <li>Copy the Page access token below. Find your app secret under App settings → Basic.</li>
+  </ol>
+  <form class="stack" onsubmit={connect}>
+    <label>
+      Page access token<input
+        type="password"
+        autocomplete="off"
+        required
+        minlength="10"
+        bind:value={token}
+      />
+    </label>
+    <label>
+      App secret<input type="password" autocomplete="off" required minlength="10" bind:value={secret} />
+    </label>
+    <p>These stay encrypted on your server. Connecting won’t turn on replies.</p>
+    <button class="primary" disabled={busy}>Check Page</button>
+  </form>
+  <details>
+    <summary>Permissions and app review</summary>
+    <p>
+      Use a Page access token with pages_messaging and pages_manage_metadata. For a Page you own, start
+      with Standard Access and an app role. Follow Meta’s prompts for Live mode, review or verification
+      if required for your audience. Do not use Instagram or user tokens.
     </p>
   </details>
 {:else if !setup.username || replace}
@@ -58,8 +181,12 @@
       </a>. Create a business app and choose the Instagram messaging use case.
     </li>
     <li>
-      Under Instagram, choose <strong>API setup with Instagram login</strong>. Add your account, accept
-      the tester invitation in Instagram if prompted, and select Generate token.
+      On older apps, choose <strong>API setup with Instagram login</strong>. Add your account, accept the
+      tester invitation in Instagram if prompted, and select Generate token.
+    </li>
+    <li>
+      If Meta only shows Unified Login, use the hosted signup setup in the project’s environment guide
+      instead. It supports new Meta apps.
     </li>
     <li>Copy the token below. Find your app secret under App settings → Basic.</li>
   </ol>
@@ -91,10 +218,10 @@
 {:else if !setup.checked}
   <h3>2 of 4 · Tell Meta where to send DMs</h3>
   <p>
-    In Instagram API setup, open Configure webhooks. Copy these two values, then select Verify and save
-    in Meta.
+    In {facebook ? 'Messenger API settings' : 'Instagram API setup'}, open Configure webhooks. Copy these
+    two values, then select Verify and save in Meta.
   </p>
-  {#each [setup.origin + '/webhook', setup.verify ?? ''] as value, i (value)}
+  {#each [setup.origin + (facebook ? '/webhook?channel=facebook' : '/webhook'), setup.verify ?? ''] as value, i (value)}
     <label>
       {i ? 'Verify token' : 'Callback URL'}<input
         readonly
@@ -120,9 +247,9 @@
 {:else if !setup.subscribed && !setup.problem && (setup.expires ?? 0) > Date.now()}
   <h3>3 of 4 · Listen for new messages</h3>
   <p>
-    In Meta’s Instagram webhook fields, turn on <strong>messages</strong> and
-    <strong>messaging_postbacks</strong>. Finish below to subscribe @{setup.username}. Replies stay off
-    until you choose Set Live.
+    In Meta’s {facebook ? 'Page' : 'Instagram'} webhook fields, turn on only
+    <strong>messages</strong> and <strong>messaging_postbacks</strong>. Finish below to subscribe {handle}.
+    Replies stay off until you choose Set Live.
   </p>
   <button
     class="primary"
@@ -137,8 +264,10 @@
 {:else if !setup.ready && !setup.problem && (setup.expires ?? 0) > Date.now()}
   <h3>4 of 4 · Check your inbox</h3>
   <p>
-    From a different Instagram account, send a DM to @{setup.username}. Replylane needs to verify one
-    incoming message. It won’t reply to this check.
+    {facebook
+      ? `From a different Facebook account, message ${handle} on Messenger.`
+      : `From a different Instagram account, send a DM to ${handle}.`} BotReply needs to verify one incoming
+    message. It won’t reply to this check.
   </p>
   <button
     class="primary"
@@ -151,12 +280,14 @@
     Check for my DM
   </button>
   {#if waiting}<p>
-      If nothing arrives, check the message subscription and app secret. In development mode, use a
-      tester account.
+      If nothing arrives, check the message subscription and app secret. In development mode, use
+      {facebook ? 'an account with a role on the app' : 'a tester account'}.
     </p>{/if}
-  <button class="secondary" onclick={() => (replace = true)}>Re-enter account details</button>
+  <button class="secondary" onclick={() => (replace = true)}>
+    Re-enter {facebook ? 'Page' : 'account'} details
+  </button>
 {:else}
-  <h3>@{setup.username}</h3>
+  <h3>{handle}</h3>
   <p>
     {setup.ready
       ? 'Connected. Use Set Live in the editor when your reply is ready.'
@@ -165,16 +296,21 @@
   <details>
     <summary>Connection details</summary>
     <p>Last verified webhook · {setup.last ? new Date(setup.last).toLocaleString() : 'None yet'}</p>
-    <p>
-      Token expiry · {setup.expires ? new Date(setup.expires).toLocaleDateString() : 'Unknown'}. {setup.scheduled
-        ? 'Automatic refresh scheduled.'
-        : 'Refresh runs on incoming messages.'}
-    </p>
+    {#if facebook}<p>If Page access changes, reconnect with a fresh Page token.</p>
+    {:else}
+      <p>
+        Token expiry · {setup.expires ? new Date(setup.expires).toLocaleDateString() : 'Unknown'}. {setup.scheduled
+          ? 'Automatic refresh scheduled.'
+          : 'Refresh runs on incoming messages.'}
+      </p>
+    {/if}
     <p>
       If new messages don’t appear, check the app secret, webhook subscriptions, message access and
       conversation routing in Meta.
     </p>
     <button class="secondary" onclick={() => run('read')}>Check again</button>
   </details>
-  <button class="secondary" onclick={() => (replace = true)}>Reconnect account</button>
+  <button class="secondary" onclick={() => (replace = true)}>
+    Reconnect {facebook ? 'Page' : 'account'}
+  </button>
 {/if}

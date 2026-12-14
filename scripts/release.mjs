@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// One-command Cloudflare release for Replylane.
+// One-command Cloudflare release for BotReply.
 //
-//   pnpm release                      -> https://replylane.<your-subdomain>.workers.dev
-//   pnpm release replylane.example.com -> Custom Domain on a zone in your account
+//   pnpm release                      -> https://botreply.<your-subdomain>.workers.dev
+//   pnpm release botreply.example.com -> Custom Domain on a zone in your account
 //   pnpm release <host> --adopt        -> take over a Worker/D1/hostname this checkout didn't create
 //
 // Auth: CLOUDFLARE_API_TOKEN (+ CLOUDFLARE_ACCOUNT_ID), or `pnpm exec wrangler login`.
@@ -19,7 +19,8 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 
 const HOST_RE = /^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
 const CRON = '*/5 * * * *'; // Recover interrupted work and refresh tokens when due.
-const STRIP_ENV = ['OWNER_PASSWORD', 'CRON_SECRET', 'APP_ORIGIN'];
+const SaaS = ['CLERK_PUBLISHABLE_KEY','CLERK_SECRET_KEY','CLERK_JWT_KEY','META_PUBLIC_ACCESS','META_APP_ID','META_CONFIG_ID','META_FACEBOOK_CONFIG_ID','META_FACEBOOK_PUBLIC_ACCESS','META_APP_SECRET','META_VERIFY_TOKEN'];
+const STRIP_ENV = ['OWNER_PASSWORD', 'CRON_SECRET', 'APP_ORIGIN',...SaaS];
 
 class ReleaseError extends Error {}
 const fail = (msg) => { throw new ReleaseError(msg); };
@@ -27,7 +28,7 @@ const fail = (msg) => { throw new ReleaseError(msg); };
 const USAGE = `Usage: pnpm release [hostname] [--adopt]
 
   pnpm release                        Deploy to the free workers.dev subdomain
-  pnpm release replylane.example.com  Deploy to a Custom Domain (zone must be on your Cloudflare account)
+  pnpm release botreply.example.com  Deploy to a Custom Domain (zone must be on your Cloudflare account)
   --adopt                             Take over an existing Worker, D1 database or hostname that this
                                       checkout has no record of (needs the old .local/owner-password
                                       if the Worker already has one)
@@ -44,7 +45,7 @@ export function parseArgs(argv) {
     else {
       const host = arg.toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
       if (!HOST_RE.test(host) || host.endsWith('.workers.dev'))
-        fail(`"${arg}" is not a hostname. Use a bare custom hostname like replylane.example.com, or no argument for workers.dev.`);
+        fail(`"${arg}" is not a hostname. Use a bare custom hostname like botreply.example.com, or no argument for workers.dev.`);
       opts.host = host;
     }
   }
@@ -106,6 +107,12 @@ export async function main({
 
   if (!fs.existsSync(wranglerBin)) fail('Wrangler is not installed. Run pnpm install first.');
   const base = JSON.parse(fs.readFileSync(path.join(root, 'wrangler.json'), 'utf8'));
+  let state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : null;
+  if (base.name === 'botreply' && state?.worker === 'replylane' && state.databaseId) {
+    base.name = state.worker;
+    const db = base.d1_databases?.find((d) => d.binding === 'DB');
+    if (db) db.database_name = 'replylane';
+  }
   const worker = base.name;
   const dbName = base.d1_databases?.find((d) => d.binding === 'DB')?.database_name;
   if (!worker || !dbName || !base.assets?.directory) fail('wrangler.json needs name, assets.directory and a DB D1 binding.');
@@ -149,7 +156,7 @@ export async function main({
   log(`  account ${accountId}, Worker "${worker}", target ${target}`);
 
   // 2. What does this checkout remember?
-  let state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, 'utf8')) : null;
+
   if (state) {
     if (state.accountId !== accountId) fail(`.local/release.json belongs to account ${state.accountId}, but you're signed in to ${accountId}. Refusing to deploy a second copy.`);
     if (state.worker !== worker) fail(`.local/release.json is for Worker "${state.worker}", but wrangler.json names "${worker}".`);
@@ -194,7 +201,7 @@ export async function main({
   }
   if (unknown.length && !opts.adopt) fail(
     'This checkout has no record of:\n' + unknown.map((u) => `  • ${u}`).join('\n') + '\n' +
-    'Refusing to overwrite something that may not be yours. If they are this Replylane, copy .local/ from\n' +
+    'Refusing to overwrite something that may not be yours. If they are this BotReply, copy .local/ from\n' +
     'the machine that released it, or run again with --adopt to take them over.');
 
   let knownOrigin = state?.origin || (opts.host ? `https://${opts.host}` : '');
@@ -223,7 +230,10 @@ export async function main({
   const cronSecret = ensureSecret(cronPath, log);
   if (password.length < 24) fail('.local/owner-password must be at least 24 characters.');
 
-  if (workerExists && remoteHasPassword && knownOrigin) {
+  const clerkEnabled = remoteSecrets.includes('CLERK_PUBLISHABLE_KEY') || !!env.CLERK_PUBLISHABLE_KEY;
+  if (clerkEnabled !== (remoteSecrets.includes('CLERK_SECRET_KEY') || !!env.CLERK_SECRET_KEY))
+    fail('Set both CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY to enable sign-ups.');
+  if (workerExists && remoteHasPassword && knownOrigin && !remoteSecrets.includes('CLERK_PUBLISHABLE_KEY')) {
     // Prove ownership with a short-lived session. Never send the password to a release hostname.
     const expires = Date.now()+60000;
     const proof = createHmac('sha256',password).update('session:'+expires).digest('hex');
@@ -263,13 +273,14 @@ export async function main({
   const put = {};
   if (!have.includes('OWNER_PASSWORD')) put.OWNER_PASSWORD = password;
   if (!have.includes('CRON_SECRET')) put.CRON_SECRET = cronSecret;
+  for (const name of SaaS) if (env[name] && !have.includes(name)) put[name]=env[name];
   if (Object.keys(put).length) {
     step(`Storing ${Object.keys(put).join(' and ')} as Worker secrets`);
     must(['secret', 'bulk', '--name', worker], 'Uploading secrets', {input: JSON.stringify(put)});
   }
 
-  log(`\n✓ Replylane is live at ${state.origin}
-  Sign in with the password in ${pwPath}
+  log(`\n✓ BotReply is live at ${state.origin}
+  ${clerkEnabled ? 'Clerk sign-up is enabled. Keep the local encryption key safe.' : 'Sign in with the password in '+pwPath}
   Delivery recovery and token refresh cron: ${CRON} (UTC)`);
   return state;
 }
