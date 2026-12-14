@@ -32,13 +32,13 @@ if (a === 'deploy') {
   const cfg = JSON.parse(fs.readFileSync(args[args.indexOf('--config') + 1], 'utf8'));
   cf.deploys.push(cfg);
   cf.workers[cfg.name] ??= {secrets: {}};
-  return done(cfg.workers_dev ? 'Deployed replylane triggers\n  https://replylane.owner-sub.workers.dev\n' : 'Deployed\n');
+  return done(cfg.workers_dev ? 'Deployed botreply triggers\n  https://botreply.owner-sub.workers.dev\n' : 'Deployed\n');
 }
 process.exit(2);
 `;
 
 function project(fake = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'replylane-release-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'botreply-release-'));
   for (const f of ['wrangler.json', 'worker.js']) fs.copyFileSync(path.join(repo, f), path.join(root, f));
   fs.mkdirSync(path.join(root, 'node_modules/wrangler/bin'), {recursive: true});
   fs.writeFileSync(path.join(root, 'node_modules/wrangler/bin/wrangler.js'), FAKE_WRANGLER);
@@ -55,7 +55,7 @@ function project(fake = {}) {
 }
 
 test('parseArgs accepts hostnames and rejects junk', () => {
-  assert.equal(parseArgs(['Replylane.example.com']).host, 'replylane.example.com');
+  assert.equal(parseArgs(['BotReply.example.com']).host, 'botreply.example.com');
   assert.equal(parseArgs(['https://a.example.com/']).host, 'a.example.com');
   assert.equal(parseArgs([]).host, null);
   assert.throws(() => parseArgs(['not a host']));
@@ -80,14 +80,14 @@ test('runtimeConfig points at worker.js with cron, D1 and custom domain', () => 
 test('first workers.dev release creates D1, learns origin, stores secrets; second release is stable', async () => {
   const p = project();
   const state = await p.run([]);
-  assert.equal(state.origin, 'https://replylane.owner-sub.workers.dev');
+  assert.equal(state.origin, 'https://botreply.owner-sub.workers.dev');
   let cf = p.cf();
   assert.equal(cf.dbs.length, 1);
   assert.equal(cf.deploys.length, 1);
   assert.equal(cf.deploys[0].workers_dev, true);
   assert.equal(cf.deploys[0].vars.APP_ORIGIN, state.origin);
   const pw = p.read('owner-password').trim();
-  assert.equal(cf.workers.replylane.secrets.OWNER_PASSWORD, pw);
+  assert.equal(cf.workers.botreply.secrets.OWNER_PASSWORD, pw);
   assert.ok(pw.length >= 24);
   for (const f of ['owner-password', 'cron-secret']) assert.equal(fs.statSync(path.join(p.root, '.local', f)).mode & 0o777, 0o600);
   assert.ok(cf.calls.every((c) => !c.leaked && c.args.every((a) => !a.includes(pw))), 'secrets only via stdin');
@@ -104,12 +104,12 @@ test('first workers.dev release creates D1, learns origin, stores secrets; secon
 
 test('custom domain release uses custom_domain and workers_dev false', async () => {
   const p = project();
-  await p.run(['replylane.example.com']);
+  await p.run(['botreply.example.com']);
   const d = p.cf().deploys;
   assert.equal(d.length, 1);
   assert.equal(d[0].workers_dev, false);
-  assert.deepEqual(d[0].routes, [{pattern: 'replylane.example.com', custom_domain: true}]);
-  assert.equal(d[0].vars.APP_ORIGIN, 'https://replylane.example.com');
+  assert.deepEqual(d[0].routes, [{pattern: 'botreply.example.com', custom_domain: true}]);
+  assert.equal(d[0].vars.APP_ORIGIN, 'https://botreply.example.com');
 });
 
 test('refuses a hostname that already resolves, without touching anything', async () => {
@@ -120,21 +120,21 @@ test('refuses a hostname that already resolves, without touching anything', asyn
 });
 
 test('refuses unknown existing Worker and D1; --adopt needs the old password', async () => {
-  const p = project({workers: {replylane: {secrets: {OWNER_PASSWORD: 'x'.repeat(30)}}}, dbs: [{uuid: 'old', name: 'replylane'}]});
-  await assert.rejects(p.run([]), /no record of[\s\S]*D1 database[\s\S]*Worker "replylane"/);
+  const p = project({workers: {botreply: {secrets: {OWNER_PASSWORD: 'x'.repeat(30)}}}, dbs: [{uuid: 'old', name: 'botreply'}]});
+  await assert.rejects(p.run([]), /no record of[\s\S]*D1 database[\s\S]*Worker "botreply"/);
   await assert.rejects(p.run(['--adopt']), /owner-password is missing/);
   fs.mkdirSync(path.join(p.root, '.local'), {recursive: true});
   fs.writeFileSync(path.join(p.root, '.local/owner-password'), 'x'.repeat(30) + '\n', {mode: 0o644});
   await p.run(['--adopt']);
   const cf = p.cf();
-  assert.equal(cf.workers.replylane.secrets.OWNER_PASSWORD, 'x'.repeat(30), 'existing password kept');
-  assert.ok(cf.workers.replylane.secrets.CRON_SECRET);
+  assert.equal(cf.workers.botreply.secrets.OWNER_PASSWORD, 'x'.repeat(30), 'existing password kept');
+  assert.ok(cf.workers.botreply.secrets.CRON_SECRET);
   assert.equal(cf.deploys.at(-1).d1_databases[0].database_id, 'old');
   assert.equal(fs.statSync(path.join(p.root, '.local/owner-password')).mode & 0o777, 0o600);
 });
 
 test('adopting a custom domain fails closed when the local password is wrong', async () => {
-  const p = project({workers: {replylane: {secrets: {OWNER_PASSWORD: 'y'.repeat(30)}}}});
+  const p = project({workers: {botreply: {secrets: {OWNER_PASSWORD: 'y'.repeat(30)}}}});
   fs.mkdirSync(path.join(p.root, '.local'));
   fs.writeFileSync(path.join(p.root, '.local/owner-password'), 'z'.repeat(30));
   await assert.rejects(p.run(['r.example.com', '--adopt'], {fetchImpl: async () => ({status: 401})}), /does not match/);
@@ -144,7 +144,7 @@ test('adopting a custom domain fails closed when the local password is wrong', a
 test('refuses to move an existing release to a different target', async () => {
   const p = project();
   await p.run([]);
-  await assert.rejects(p.run(['replylane.example.com']), /last released to workers.dev/);
+  await assert.rejects(p.run(['botreply.example.com']), /last released to workers.dev/);
 });
 
 test('explains how to sign in', async () => {
@@ -167,4 +167,40 @@ test('a denied lookup does not suggest registering another subdomain',async()=>{
   const p=project();
   await assert.rejects(p.run([],{fetchImpl:async()=>({json:async()=>({errors:[{code:10000}]})})}),/token permissions/);
   assert.equal(p.cf().dbs.length,0);
+});
+
+test('hosted releases require paired Clerk keys and keep provider credentials out of build configuration and logs', async () => {
+  const p = project();
+  const env = {
+    PATH: p.root + '/bin:' + process.env.PATH,
+    FAKE_CF: p.root + '/fake-cf.json',
+    CLERK_PUBLISHABLE_KEY: 'publishable-fixture'
+  };
+  await assert.rejects(p.run([], {env}), /Set both CLERK/);
+  assert.equal(p.cf().dbs.length, 0);
+  env.CLERK_SECRET_KEY = 'private-clerk-fixture';
+  env.META_APP_SECRET = 'private-meta-fixture';
+  await p.run([], {env});
+  await p.run([], {env, fetchImpl: async () => ({status:303})});
+  const cf = p.cf();
+  assert.equal(cf.workers.botreply.secrets.CLERK_SECRET_KEY, env.CLERK_SECRET_KEY);
+  assert.equal(cf.workers.botreply.secrets.META_APP_SECRET, env.META_APP_SECRET);
+  assert.doesNotMatch(JSON.stringify([cf.calls, cf.deploys, p.logs]), /private-(clerk|meta)-fixture/);
+});
+
+test('upgrades a recorded single-owner release without replacing its Worker or database', async () => {
+  const password='x'.repeat(36);
+  const p=project({workers:{replylane:{secrets:{OWNER_PASSWORD:password}}},dbs:[{uuid:'old-db',name:'replylane'}]});
+  const local=path.join(p.root,'.local');
+  fs.mkdirSync(local);
+  fs.writeFileSync(path.join(local,'owner-password'),password);
+  fs.writeFileSync(path.join(local,'release.json'),JSON.stringify({
+    version:1,accountId:'acct1',target:'workers.dev',origin:'https://replylane.owner-sub.workers.dev',databaseId:'old-db',worker:'replylane'
+  }));
+  await p.run([]);
+  const cf=p.cf();
+  assert.equal(cf.deploys[0].name,'replylane');
+  assert.equal(cf.deploys[0].d1_databases[0].database_id,'old-db');
+  assert.equal(cf.dbs.length,1);
+  assert.deepEqual(Object.keys(cf.workers),['replylane']);
 });

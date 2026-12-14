@@ -7,6 +7,6 @@ export default {
       headers: { authorization: 'Bearer ' + env.CRON_SECRET }
     });
     const response = await app.fetch(request, env, ctx);
-    if (!response.ok) throw new Error('Check the Instagram connection in Replylane.');
+    if (!response.ok) throw new Error('Check the Instagram connection in BotReply.');
   }
 };

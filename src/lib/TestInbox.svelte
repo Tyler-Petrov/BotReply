@@ -3,8 +3,12 @@
   import { post } from './client';
   import type { Flow } from './model';
   import Phone from './Phone.svelte';
-  let { username, hasVersion, hasLive }: { username?: string; hasVersion: boolean; hasLive: boolean } =
-    $props();
+  let {
+    username,
+    hasVersion,
+    hasLive,
+    channel = 'Instagram'
+  }: { username?: string; hasVersion: boolean; hasLive: boolean; channel?: string } = $props();
   let message = $state('Can I see your bouquets?'),
     sender = $state('Alex'),
     story = $state(false),
@@ -23,7 +27,7 @@
             action: 'test',
             text: message,
             person: sender,
-            story,
+            story: channel === 'Instagram' && story,
             drafts: scope === 'drafts',
             live: scope === 'instagram'
           })),
@@ -46,7 +50,7 @@
     }}
   >
     <h2>Try an incoming DM</h2>
-    <p>This runs your rules here only. Nobody on Instagram receives a message.</p>
+    <p>This runs your rules here only. Nobody on {channel} receives a message.</p>
     <label>
       Message from<select bind:value={sender}><option>Alex</option><option>Sam</option></select>
     </label>
@@ -57,10 +61,12 @@
         Automations<select bind:value={scope}>
           <option value="drafts">All saved drafts</option>
           <option value="test" disabled={!hasVersion}>Published for testing</option>
-          {#if hasLive}<option value="instagram">Published to Instagram</option>{/if}
+          {#if hasLive}<option value="instagram">Published to {channel}</option>{/if}
         </select>
       </label>
-      <label class="check"><input type="checkbox" bind:checked={story} />Reply to a story</label>
+      {#if channel === 'Instagram'}<label class="check">
+          <input type="checkbox" bind:checked={story} />Reply to a story
+        </label>{/if}
       <button type="button" class="subtle" onclick={() => test(true)}>
         <RotateCcw />Reset test history
       </button>

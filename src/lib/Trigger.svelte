@@ -1,7 +1,12 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { modes, type Flow } from './model';
-  let { flow, apply, busy }: { flow: Flow; apply: (draft: Flow) => void; busy: boolean } = $props();
+  let {
+    flow,
+    apply,
+    busy,
+    stories = true
+  }: { flow: Flow; apply: (draft: Flow) => void; busy: boolean; stories?: boolean } = $props();
   const draft = $state(untrack(() => $state.snapshot(flow)));
 </script>
 
@@ -45,8 +50,8 @@
       <option value={true}>Once every 24 hours</option><option value={false}>Every time</option>
     </select>
   </label>
-  <label class="check">
-    <input type="checkbox" bind:checked={draft.skipStory} />Skip replies to Instagram stories
-  </label>
+  {#if stories}<label class="check">
+      <input type="checkbox" bind:checked={draft.skipStory} />Skip replies to Instagram stories
+    </label>{/if}
   <button class="primary" disabled={busy}>Save trigger</button>
 </form>

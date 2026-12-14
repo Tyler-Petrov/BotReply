@@ -3,8 +3,8 @@ import { createHash, createHmac } from 'node:crypto';
 import { error } from '@sveltejs/kit';
 import { carousel } from './carousel';
 import { day, origin } from './config';
-import { type Connection, MetaError, send, save, encrypt, decrypt } from './instagram';
-import { database, workspace } from './store';
+import { type Connection, MetaError, current, send, save, encrypt, decrypt } from './instagram';
+import { database, facebook, workspace, viewer } from './store';
 import { greetingTooLong, keywords, modes, selectFlow, type Flow } from '../model';
 
 const https = z
@@ -36,8 +36,7 @@ export const schema = z.object({
     .max(10)
 });
 export function valid(flow: Flow, live = false) {
-  if (greetingTooLong(flow.greeting))
-    error(400, 'Shorten the greeting to fit Instagram’s 1,000-byte limit.');
+  if (greetingTooLong(flow.greeting)) error(400, 'Shorten the greeting to fit the 1,000-byte limit.');
   if (flow.trigger === 'keyword' && !keywords(flow).length) error(400, 'Add a keyword to your trigger.');
   if (!flow.cards.length && !flow.greeting.trim()) error(400, 'Write a greeting or add a gallery card.');
   if (!flow.cards.length) return;
@@ -80,13 +79,13 @@ export async function simulate(
   const hit = selectFlow(
     drafts ? items : items.filter((a) => !!a.account === live),
     text,
-    story,
+    story && !facebook(),
     drafts
   );
   if (!hit) return { reason: 'No matching reply. Check the trigger and the selected versions.' };
   valid(hit.flow);
   const db = await database();
-  const key = ['test', drafts ? 'draft' : live ? 'live' : 'test', person, hit.id].join('/');
+  const key = ['test', viewer(), drafts ? 'draft' : live ? 'live' : 'test', person, hit.id].join('/');
   const now = Date.now();
   const result = await db.execute({
     sql: `INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value
@@ -140,23 +139,41 @@ function version(flow: Flow) {
 // Persist the matching decision before acknowledging Meta. Never retain the incoming text.
 export async function enqueue(c: Connection, messages: Incoming[]) {
   const db = await database();
-  const hash = (value: string) => createHmac('sha256', c.secret).update(value).digest('hex');
+  const guard = current(c);
+  const proof = c.tenant === 'owner' ? 'proof/' : 'proof/' + c.tenant + '/';
+  const hash = (value: string) =>
+    createHmac('sha256', c.secret)
+      .update(c.tenant === 'owner' ? value : c.tenant + '/' + value)
+      .digest('hex');
   const now = Date.now();
+  await db.execute({
+    sql: `INSERT OR REPLACE INTO settings SELECT ?,? WHERE ${guard.sql}`,
+    args: ['lastWebhook/' + c.tenant, String(now), ...guard.args]
+  });
+  async function commit(queries: Parameters<typeof db.batch>[0]) {
+    // Test the snapshot in the same D1 transaction as the guarded inserts.
+    // A concurrent refresh must cause redelivery, not a successful empty acknowledgment.
+    const [check] = await db.batch([
+      { sql: `SELECT 1 WHERE ${guard.sql}`, args: guard.args },
+      ...queries
+    ]);
+    if (!check.rows.length) error(503, 'Connection changed. Retry the webhook.');
+  }
   if (!c.signed) {
-    await db.batch(
+    await commit(
       messages.map(({ message }) => ({
-        sql: 'INSERT OR IGNORE INTO settings VALUES (?,?)',
-        args: ['proof/' + hash(message.mid), String(now)]
+        sql: `INSERT OR IGNORE INTO settings SELECT ?,? WHERE ${guard.sql}`,
+        args: [proof + hash(message.mid), String(now), ...guard.args]
       }))
     );
     await save({ ...c, signed: true });
     return;
   }
-  const { items } = await workspace();
+  const { items } = await workspace(c.tenant);
   const active = items.filter((a) => a.account === c.id);
   const queries = [];
   for (const { message: m, sender, timestamp } of messages) {
-    const hit = selectFlow(active, m.text ?? '', !!m.reply_to?.story);
+    const hit = selectFlow(active, m.text ?? '', !facebook(c.tenant) && !!m.reply_to?.story);
     if (!hit) continue;
     const { id, flow } = hit;
     const mid = hash(m.mid),
@@ -164,27 +181,39 @@ export async function enqueue(c: Connection, messages: Incoming[]) {
     queries.push(
       {
         sql: `INSERT OR IGNORE INTO events
-        SELECT ?,?,?,?,'pending','Waiting for Instagram'
-        WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key=?)
-        AND NOT EXISTS (SELECT 1 FROM events WHERE flow=? AND person=? AND at>? AND state IN ('pending','greeted','sent','partial','unconfirmed'))`,
-        args: [mid, id, person, now, 'proof/' + mid, id, person, flow.daily ? now - day : now]
+        SELECT ?,?,?,?,'pending','Waiting for delivery',?
+        WHERE ${guard.sql} AND NOT EXISTS (SELECT 1 FROM settings WHERE key=?)
+        AND NOT EXISTS (SELECT 1 FROM events WHERE tenant=? AND flow=? AND person=? AND at>? AND state IN ('pending','greeted','sent','partial','unconfirmed'))`,
+        args: [
+          mid,
+          id,
+          person,
+          now,
+          c.tenant,
+          ...guard.args,
+          proof + mid,
+          c.tenant,
+          id,
+          person,
+          flow.daily ? now - day : now
+        ]
       },
       {
-        sql: `INSERT OR IGNORE INTO jobs SELECT mid,?,?,?,0 FROM events
-        WHERE mid=? AND flow=? AND state IN ('pending','greeted')`,
-        args: [encrypt(sender.id, mid), timestamp, version(flow), mid, id]
+        sql: `INSERT OR IGNORE INTO jobs SELECT mid,?,?,?,0,tenant FROM events
+        WHERE tenant=? AND mid=? AND flow=? AND state IN ('pending','greeted') AND ${guard.sql}`,
+        args: [encrypt(sender.id, mid), timestamp, version(flow), c.tenant, mid, id, ...guard.args]
       }
     );
   }
-  if (queries.length) await db.batch(queries);
+  if (queries.length) await commit(queries);
 }
 
 // A lease protects concurrent deliveries. If a Worker stops, cron can reclaim the job.
 export async function drain(c: Connection) {
   const db = await database();
   const jobs = await db.execute({
-    sql: 'SELECT mid FROM jobs WHERE available<=? ORDER BY received LIMIT 4',
-    args: [Date.now()]
+    sql: 'SELECT mid FROM jobs WHERE tenant=? AND available<=? ORDER BY received LIMIT 4',
+    args: [c.tenant, Date.now()]
   });
   for (const job of jobs.rows) {
     if ((await deliver(c, String(job.mid))) === 'token-rejected') break;
@@ -193,30 +222,38 @@ export async function drain(c: Connection) {
 async function deliver(c: Connection, mid: string) {
   const db = await database();
   const now = Date.now();
+  const guard = current(c);
   const job = (
     await db.execute({
-      sql: 'UPDATE jobs SET available=? WHERE mid=? AND available<=? RETURNING *',
-      args: [now + 60000, mid, now]
+      sql: `UPDATE jobs SET available=? WHERE tenant=? AND mid=? AND available<=? AND ${guard.sql} RETURNING *`,
+      args: [now + 60000, c.tenant, mid, now, ...guard.args]
     })
   ).rows[0];
   if (!job) return;
   const event = (await db.execute({ sql: 'SELECT flow,state FROM events WHERE mid=?', args: [mid] }))
     .rows[0];
+  if (!event) return;
+  const claimArgs = [mid, c.tenant, Number(job.available)];
+  const claim = 'EXISTS (SELECT 1 FROM jobs WHERE mid=? AND tenant=? AND available=?)';
+  const cleanup = { sql: 'DELETE FROM jobs WHERE mid=? AND tenant=? AND available=?', args: claimArgs };
   // A prior attempt crossed the API boundary but did not record its outcome.
   // Instagram has no idempotency key for this send. Leave the result for the owner.
   if (event.state !== 'pending' && event.state !== 'greeted') {
-    await db.execute({ sql: 'DELETE FROM jobs WHERE mid=?', args: [mid] });
+    await db.execute(cleanup);
     return;
   }
   const id = String(event.flow);
   const timestamp = Number(job.received);
   const recipient = decrypt(String(job.recipient), mid);
   let greeted = event.state === 'greeted';
-  const { items } = await workspace();
+  const { items } = await workspace(c.tenant);
   const flow = items.find((a) => a.id === id && a.active && a.account === c.id)?.published;
   let tokenRejected = false;
+  const channel = facebook(c.tenant) ? 'Messenger' : 'Instagram';
+  const lease = `${claim} AND ${guard.sql}`;
+  const leaseArgs = [...claimArgs, ...guard.args];
   let state = 'sent',
-    detail = 'Instagram confirmed the reply';
+    detail = channel + ' confirmed the reply';
   try {
     if (!flow || version(flow) !== job.version)
       throw new MetaError('Reply paused or changed before delivery.');
@@ -227,12 +264,12 @@ async function deliver(c: Connection, mid: string) {
         for (const b of card.buttons ?? []) {
           const label = card.title + ' · ' + b.title;
           const key = createHash('sha256')
-            .update(JSON.stringify([id, index, label, b.url]))
+            .update(JSON.stringify([c.tenant, id, index, label, b.url]))
             .digest('hex')
             .slice(0, 32);
           inserts.push({
-            sql: 'INSERT OR IGNORE INTO links(key,flow,label,url) VALUES(?,?,?,?)',
-            args: [key, id, label, b.url]
+            sql: `INSERT OR IGNORE INTO links(key,flow,label,url,tenant) SELECT ?,?,?,?,? WHERE ${lease}`,
+            args: [key, id, label, b.url, c.tenant, ...leaseArgs]
           });
           b.url = origin + '/go/' + key;
         }
@@ -243,13 +280,12 @@ async function deliver(c: Connection, mid: string) {
       // Mark each attempt before sending. Only a confirmed greeting may advance to a gallery.
       const attempt = await db.execute({
         sql: `UPDATE events SET state='unconfirmed',detail=? WHERE mid=? AND state=?
-          AND EXISTS (SELECT 1 FROM jobs WHERE mid=? AND available=?)`,
+          AND ${lease}`,
         args: [
-          `No recorded confirmation for the ${part}. Check Instagram before replying manually.`,
+          `No recorded confirmation for the ${part}. Check ${channel} before replying manually.`,
           mid,
           greeted ? 'greeted' : 'pending',
-          mid,
-          Number(job.available)
+          ...leaseArgs
         ]
       });
       if (!attempt.rowsAffected) throw new Error('Delivery lease lost');
@@ -264,8 +300,8 @@ async function deliver(c: Connection, mid: string) {
       greeted = true;
       if (gallery)
         await db.execute({
-          sql: "UPDATE events SET state='greeted', detail='Greeting confirmed. Waiting for gallery.' WHERE mid=?",
-          args: [mid]
+          sql: `UPDATE events SET state='greeted', detail='Greeting confirmed. Waiting for gallery.' WHERE mid=? AND ${claim}`,
+          args: [mid, ...claimArgs]
         });
     }
     if (gallery) await deliverPart('gallery', gallery);
@@ -277,8 +313,11 @@ async function deliver(c: Connection, mid: string) {
     if (tokenRejected) await save({ ...c, problem: e.message });
   }
   await db.batch([
-    { sql: 'UPDATE events SET state=?,detail=? WHERE mid=?', args: [state, detail, mid] },
-    { sql: 'DELETE FROM jobs WHERE mid=?', args: [mid] }
+    {
+      sql: `UPDATE events SET state=?,detail=? WHERE mid=? AND ${claim}`,
+      args: [state, detail, mid, ...claimArgs]
+    },
+    cleanup
   ]);
   if (tokenRejected) return 'token-rejected';
 }

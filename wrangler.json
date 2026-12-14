@@ -1,9 +1,9 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "replylane",
+  "name": "botreply",
   "compatibility_date": "2026-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "main": ".svelte-kit/cloudflare-worker.js",
   "assets": { "directory": ".svelte-kit/cloudflare", "binding": "ASSETS" },
-  "d1_databases": [{ "binding": "DB", "database_name": "replylane", "database_id": "local" }]
+  "d1_databases": [{ "binding": "DB", "database_name": "botreply", "database_id": "local" }]
 }

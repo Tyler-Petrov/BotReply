@@ -1,3 +1,4 @@
+import { clerkKey } from '$lib/server/auth';
 import { env } from '$env/dynamic/private';
 import { fail, redirect } from '@sveltejs/kit';
 import { day, equal, session } from '$lib/server/config';
@@ -17,3 +18,5 @@ export const actions: Actions = {
     redirect(303, '/');
   }
 };
+
+export const load = () => ({ clerkKey });

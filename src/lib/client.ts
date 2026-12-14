@@ -1,6 +1,12 @@
+function endpoint() {
+  return new URLSearchParams(location.search).get('channel') === 'facebook'
+    ? '/manage?channel=facebook'
+    : '/manage';
+}
+
 export async function post<T>(body: object): Promise<T> {
   const response = await fetch(
-    '/manage',
+    endpoint(),
     body instanceof Blob
       ? { method: 'POST', body }
       : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }

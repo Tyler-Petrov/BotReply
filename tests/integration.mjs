@@ -4,7 +4,7 @@
 import {after, before, describe, test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {createCipheriv, createDecipheriv, createHash, createHmac, randomBytes} from 'node:crypto';
+import {generateKeyPairSync, sign, createCipheriv, createDecipheriv, createHash, createHmac, randomBytes} from 'node:crypto';
 import {runtimeConfig} from "../scripts/release.mjs";
 import {writeFileSync,mkdtempSync, readFileSync, readdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -13,7 +13,7 @@ import {Miniflare, convertV4MiniflareOptions} from 'miniflare';
 
 const root = new URL('..', import.meta.url).pathname;
 const base = JSON.parse(readFileSync(join(root, 'wrangler.json'), 'utf8'));
-const ORIGIN = 'https://replylane.test';
+const ORIGIN = 'https://botreply.test';
 const PASSWORD = 'test-owner-password-0123456789abcdef';
 const CRON_SECRET = 'test-cron-secret-0123456789';
 const IG = '17841400000000001';
@@ -22,7 +22,7 @@ const APP_SECRET = 'test-app-secret-abcdef';
 const DAY = 86400000;
 
 // Bundle exactly what `wrangler deploy` would upload.
-const outdir = mkdtempSync(join(tmpdir(), 'replylane-it-'));
+const outdir = mkdtempSync(join(tmpdir(), 'botreply-it-'));
 const wranglerConfig=runtimeConfig(base,{databaseId:'local',origin:ORIGIN});
 const config=join(outdir,'wrangler.json');
 const assetsDir=join(root,base.assets.directory);
@@ -68,6 +68,7 @@ function graphMock() {
     const call = {method: request.method, host: url.host, path: url.pathname, query: Object.fromEntries(url.searchParams),
       auth: request.headers.get('authorization'), body: text ? JSON.parse(text) : undefined};
     mock.calls.push(call);
+    if (url.host === 'graph.facebook.com' && mock.unified) return mock.unified(call);
     if (url.host !== 'graph.instagram.com') return new Response('Blocked by test', {status: 599});
     const custom = mock.override?.(call);
     if (custom) return custom;
@@ -89,24 +90,25 @@ function graphMock() {
   return mock;
 }
 
-async function boot() {
+async function boot(bindings={}) {
   const graph = graphMock();
   const mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: readFileSync(join(outdir, bundle), 'utf8'),
     compatibilityDate: wranglerConfig.compatibility_date, compatibilityFlags: wranglerConfig.compatibility_flags,
-    bindings: {OWNER_PASSWORD: PASSWORD, APP_ORIGIN: ORIGIN, CRON_SECRET},
-    d1Databases: {DB: 'replylane-test-' + randomBytes(4).toString('hex')},
+    bindings: {OWNER_PASSWORD: PASSWORD, APP_ORIGIN: ORIGIN, CRON_SECRET,...bindings},
+    d1Databases: {DB: 'botreply-test-' + randomBytes(4).toString('hex')},
     serviceBindings: {ASSETS: serveAsset},
     outboundService: graph.handle
   }));
   const app = {mf, graph, cookie: '', revision: 0, sender: 9000000};
+  app.clerk=!!bindings.CLERK_SECRET_KEY;
   app.fetch = (path, init = {}) => mf.dispatchFetch(ORIGIN + path, {redirect: 'manual', ...init});
   app.signIn = async (password = PASSWORD, origin = ORIGIN) => app.fetch('/signin', {
     method: 'POST', headers: {'content-type': 'application/x-www-form-urlencoded', accept: 'text/html', origin},
     body: new URLSearchParams({password})
   });
   app.manage = async (body, {cookie = app.cookie, origin = ORIGIN} = {}) => {
-    const res = await app.fetch('/manage', {method: 'POST',
+    const res = await app.fetch(app.page ? '/manage?channel=facebook' : '/manage', {method: 'POST',
       headers: {'content-type': 'application/json', ...(cookie && {cookie}), ...(origin && {origin})}, body: JSON.stringify(body)});
     const text = await res.text();
     const data = res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : undefined;
@@ -129,7 +131,7 @@ async function boot() {
     const headers = {'content-type': 'application/json'};
     const sig = signature === undefined ? 'sha256=' + createHmac('sha256', secret).update(body).digest('hex') : signature;
     if (sig) headers['x-hub-signature-256'] = sig;
-    return app.fetch('/webhook', {method: 'POST', headers, body});
+    return app.fetch(app.page && !app.clerk ? '/webhook?channel=facebook' : '/webhook', {method: 'POST', headers, body});
   };
   // Sends one signed DM and returns the Graph sends it caused.
   app.message = async (text, extra) => {
@@ -594,6 +596,30 @@ describe('webhook replies', () => {
     }
   });
 
+  test('a pre-upgrade verification message stays silent',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    const mid='legacy-proof';
+    const hash=createHmac('sha256',APP_SECRET).update(mid).digest('hex');
+    await db.prepare('INSERT INTO settings VALUES(?,?)').bind('proof/'+hash,String(Date.now())).run();
+    assert.equal((await app.message('hello',{mid})).sends.length,0);
+  });
+
+  test('a replaced lease prevents stale confirmation and cleanup',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    try{
+      for(const text of ['hello','tulip']){
+        app.graph.override=async()=>{
+          await db.exec('UPDATE jobs SET available=available+1000');
+          return Response.json({message_id:'confirmed-after-reclaim'});
+        };
+        assert.equal((await app.message(text)).sends.length,1);
+        assert.equal((await events(app))[0].state,'unconfirmed');
+        assert.equal(await db.prepare('SELECT COUNT(*) n FROM jobs').first('n'),1);
+        await db.exec('DELETE FROM jobs');
+      }
+    }finally{app.graph.override=undefined;await db.exec('DELETE FROM jobs')}
+  });
+
   test('stops the batch after an invalid token and resumes other queued replies on reconnect',async()=>{
     const db=await app.mf.getD1Database('DB');
     const before=app.graph.messages().length;
@@ -649,6 +675,53 @@ describe('token refresh', () => {
     assert.equal(sends[0].auth, 'Bearer ' + app.graph.token);
   });
 
+  test('a refresh during enqueue asks Meta to retry and then delivers only once',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    const fresh=encrypt({...await app.connection(),nextRefresh:Date.now()+DAY});
+    await db.exec("CREATE TRIGGER rotate BEFORE INSERT ON settings WHEN NEW.key='lastWebhook/owner' BEGIN UPDATE settings SET value='"+fresh+"' WHERE key='instagram'; END;");
+    const event=app.dm('overlap');
+    const before=app.graph.messages().length;
+    try{
+      assert.equal((await app.webhook([event])).status,503);
+      assert.equal(app.graph.messages().length,before);
+    } finally {await db.exec('DROP TRIGGER rotate')}
+    assert.equal((await app.webhook([event])).status,200);
+    await app.webhook([event]);
+    assert.equal(app.graph.messages().length,before+1);
+  });
+
+  test('a host change requires explicit reconnection and a new verification',async()=>{
+    const c=await app.connection();
+    try{
+      await app.setConnection({...c,host:'https://former-host.test'});
+      assert.equal((await app.read()).setup.ready,false);
+      const result=await app.manage({action:'connect',token:app.graph.token,secret:APP_SECRET});
+      assert.equal(result.status,200);
+      assert.equal(result.data.setup.ready,false);
+      assert.ok(result.data.setup.verify);
+      assert.equal((await app.connection()).host,ORIGIN);
+    }finally{await app.setConnection(c)}
+  });
+
+  test('a late owner refresh cannot overwrite a newer connection', async()=>{
+    const c=await app.connection();
+    await due();
+    try{
+      app.graph.override=async call=>{
+        if(call.path!=='/refresh_access_token')return;
+        await app.setConnection({...c,token:'reconnected-owner'});
+        return Response.json({error:{code:190}},{status:400});
+      };
+      await refresh();
+      assert.equal((await app.connection()).token,'reconnected-owner');
+    } finally {app.graph.override=undefined;await app.setConnection(c)}
+  });
+  test('delivers immediately after an incoming webhook refreshes the owner token',async()=>{
+    await due();
+    const {sends}=await app.message('fresh credentials');
+    assert.equal(sends[0]?.auth,'Bearer '+app.graph.token);
+  });
+
   test('forgets who sent messages after 24 hours', async () => {
     const db = await app.mf.getD1Database('DB');
     await db.prepare('UPDATE events SET at=at-?').bind(DAY + 1000).run();
@@ -680,5 +753,315 @@ describe('token refresh', () => {
     assert.match(setup.problem, /Instagram error 190/);
     assert.equal(setup.ready, false);
     assert.equal((await app.message('hello')).sends.length, 0);
+  });
+});
+
+// Deliberately collide Page, sender and message IDs with the Instagram fixtures.
+function pageGraph({path,query,method,auth,body}) {
+  if(auth==='Bearer page-only-token'){
+    if(path==='/v27.0/me' && query.fields==='id,name,category')
+      return Response.json({id:IG,name:'Blossom Store',category:'Florist'});
+    if(method==='POST' && path==='/v27.0/'+IG+'/subscribed_apps' && query.subscribed_fields==='messages,messaging_postbacks')
+      return Response.json({success:true});
+    if(method==='POST' && path==='/v27.0/'+IG+'/messages' && body.messaging_type==='RESPONSE')
+      return Response.json({message_id:'page-accepted'});
+  }
+  return Response.json({error:{code:100}},{status:400});
+}
+function pageEvent(app,msg,options={}) {
+  return app.webhook([],{raw:JSON.stringify({object:'page',entry:[{id:IG,messaging:[msg]}]}),...options});
+}
+test('self-hosted Messenger verifies the Page webhook separately and sends with a Page token',async()=>{
+  const app=await boot();
+  try{
+    await signIn(app);
+    app.page=true;
+    app.graph.unified=pageGraph;
+    const workspace=await app.read();
+    const connected=await app.ok({action:'connect',token:'page-only-token',secret:APP_SECRET});
+    const challenge='/webhook?hub.mode=subscribe&hub.challenge=234&hub.verify_token='+connected.setup.verify;
+    assert.equal((await app.fetch(challenge)).status,403);
+    assert.equal((await app.fetch(challenge+'&channel=facebook')).status,200);
+    await app.ok({action:'subscribe'});
+    await pageEvent(app,app.dm('proof'));
+    assert.equal((await app.read()).setup.ready,true);
+    await automation(app,{trigger:'default',greeting:'Page greeting'});
+    await pageEvent(app,app.dm('hello'));
+    assert.equal(greetingOf(app.graph.messages()[0]),'Page greeting');
+    app.page=false;
+    const ig=await app.read();
+    assert.notEqual(workspace.items[0].id,ig.items[0].id);
+    assert.equal(ig.setup.ready,false);
+    assert.equal(ig.report.events.length,0);
+  }finally{await app.mf.dispose()}
+});
+
+describe('Clerk workspaces and Meta Unified Login',()=>{
+  const issuer='https://clerk.botreply.test';
+  const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+  const encode=data=>Buffer.from(JSON.stringify(data)).toString('base64url');
+  function cookie(name,extra={}) {
+    const now=Math.floor(Date.now()/1000);
+    const header=encode({typ:'JWT',alg:'RS256',kid:'fixture',cat:'cl_B7d4PD111AAA'});
+    const claims=encode({iss:issuer,azp:ORIGIN,sub:'user_'+name,sid:'sess_'+name,iat:now,exp:now+60,nbf:now-5,v:2,sts:'active',...extra});
+    const jwt=header+'.'+claims;
+    return '__client_uat='+now+'; __session='+jwt+'.'+sign('sha256',Buffer.from(jwt),privateKey).toString('base64url');
+  }
+  const other='17841400000000002';
+  let app;
+  before(async()=>{
+    app=await boot({
+      CLERK_PUBLISHABLE_KEY:'pk_live_'+Buffer.from('clerk.botreply.test$').toString('base64url'),
+      CLERK_SECRET_KEY:'sk_live_fixture',
+      CLERK_JWT_KEY:publicKey.export({format:'pem',type:'spki'}),
+      META_APP_ID:'123456',META_CONFIG_ID:'654321',META_FACEBOOK_CONFIG_ID:'555555',META_APP_SECRET:APP_SECRET,META_VERIFY_TOKEN:'verify-fixture'
+    });
+    app.graph.unified=call=>{
+      const {path,auth,query}=call;
+      if (query.grant_type==='fb_exchange_token' && query.fb_exchange_token==='page-user')
+        return Response.json({access_token:'extended-user'});
+      if (query.code==='page' && query.redirect_uri===ORIGIN+'/facebook/callback')
+        return Response.json({access_token:'page-user'});
+      if (path==='/v27.0/me/accounts' && auth==='Bearer extended-user' && query.fields==='id,name,access_token')
+        return Response.json({data:[{id:IG,name:'Blossom Store',access_token:'page-only-token'}]});
+      if (auth==='Bearer page-only-token')return pageGraph(call);
+      if(path==='/v27.0/oauth/access_token' && query.client_id==='123456' && query.client_secret===APP_SECRET)
+        return Response.json({access_token:'unified-'+query.code});
+      const code=auth?.split('unified-').at(-1);
+      const id=code==='second'?other:IG;
+      if(path==='/v27.0/me' && query.fields==='client_business_id') return Response.json({client_business_id:'999'});
+      if(path==='/v27.0/me/assigned_instagram_accounts' && query.fields==='id,username')
+        return Response.json({data:code==='multiple'?[{id:IG},{id:other}]:[{id,username:'florist'+code}]});
+      if(path.endsWith('/subscribed_apps') && code==='fail-subscribe')return Response.json({success:false});
+      if(path==='/v27.0/'+id+'/subscribed_apps' && query.subscribed_fields==='messages,messaging_postbacks')return Response.json({success:true});
+      if(path==='/v27.0/'+id+'/messages')return Response.json({message_id:'mock-message'});
+      return Response.json({error:{code:100}},{status:400});
+    };
+  });
+  after(()=>app.mf.dispose());
+  const read=async user=>{
+    app.cookie=cookie(user);
+    return app.read();
+  };
+  async function start(user,channel='instagram'){
+    const r=await app.fetch('/'+channel+'/start',{method:'POST',headers:{cookie:cookie(user),origin:ORIGIN}});
+    assert.equal(r.status,303);
+    const url=new URL(r.headers.get('location'));
+    assert.equal(url.origin,'https://www.facebook.com');
+    assert.equal(url.searchParams.get('config_id'),channel==='instagram'?'654321':'555555');
+    assert.equal(url.searchParams.get('redirect_uri'),ORIGIN+'/'+channel+'/callback');
+    assert.equal(url.searchParams.has('client_secret'),false);
+    const state=url.searchParams.get('state');
+    const stateCookie=sessionCookie(r);
+    return async (as,code,route=channel)=>{
+      const r=await app.fetch('/'+route+'/callback?code='+code+'&state='+state,{headers:{cookie:cookie(as)+'; '+stateCookie}});
+      return r.headers.get('location');
+    };
+  }
+  test('requires Clerk even with an owner password, rejects forged sessions and wrong issuers',async()=>{
+    assert.equal((await app.signIn()).status,405);
+    for(const token of ['',cookie('x',{azp:'https://example.com'}),cookie('x',{iss:'https://clerk.example.com'}),cookie('x')+'forged']){
+      const result=await app.manage({action:'read'},{cookie:token});
+      assert.equal(result.status,401);
+    }
+    const a=await read('first');
+    assert.equal(a.setup.multi,true);
+    assert.doesNotMatch(JSON.stringify(a),/sk_live_|test-app-secret|verify-fixture/);
+    assert.equal((await app.manage({action:'connect',token:TOKEN,secret:APP_SECRET})).status,403);
+  });
+  test('isolates drafts, uploaded images, revision checks and test inboxes',async()=>{
+    const a=await read('first');
+    const x=a.items[0];
+    const jpeg=Uint8Array.from([255,216,255,0,255,217]);
+    const res=await app.fetch('/manage',{method:'POST',headers:{cookie:app.cookie,'content-type':'image/jpeg',origin:ORIGIN},body:jpeg});
+    const {url}=await res.json();
+    x.draft.cards[0].imageUrl=url;
+    x.draft.greeting='First private draft';
+    await app.edit('save',x.id,x.draft);
+    const sim={action:'test',story:false,person:'Alex',text:'hi',drafts:true};
+    assert.ok((await app.ok(sim)).flow);
+    const b=await read('second');
+    assert.notEqual(b.items[0].id,x.id);
+    assert.equal(b.revision,0);
+    assert.doesNotMatch(JSON.stringify(b),/First private draft/);
+    assert.equal((await app.manage({action:'save',id:x.id,revision:0,draft:x.draft})).status,404);
+    assert.equal((await app.manage({action:'save',id:b.items[0].id,revision:0,draft:x.draft})).status,400);
+    await app.ok({action:'reset'});
+    await read('first');
+    assert.match((await app.ok(sim)).reason,/already replied/);
+  });
+  test('a rejected subscription never reserves the account',async()=>{
+    assert.match(await (await start('first'))('first','fail-subscribe'),/failed/);
+    const result=await read('first');
+    assert.equal(result.setup.username,undefined);
+  });
+  test('binds OAuth to a single browser and Clerk user and rejects replay and multiple accounts',async()=>{
+    const complete=await start('first');
+    assert.match(await complete('second','first'),/expired/);
+    assert.match(await complete('first','multiple'),/selection/);
+    assert.match(await complete('first','first'),/expired/);
+    assert.match(await (await start('first'))('first','first'),/verify/);
+    assert.match(await (await start('second'))('second','first'),/conflict/);
+    assert.match(await (await start('second'))('second','second'),/verify/);
+    const a=await read('first');
+    assert.equal(a.setup.ready,false);
+    assert.equal(a.setup.username,'floristfirst');
+    assert.doesNotMatch(JSON.stringify(a),/unified-first/);
+    const db=await app.mf.getD1Database('DB');
+    const rows=await db.prepare('SELECT config FROM members').all();
+    assert.doesNotMatch(JSON.stringify(rows.results),/unified-|test-app-secret/);
+  });
+  test('routes signed multi-account batches, confirmations, links and activity to their owners',async()=>{
+    const batch=async mid=>{
+      const entry=[IG,other].map((id,i)=>({id,messaging:[{...app.dm('hello',{mid,sender:777}),recipient:{id}}]}));
+      const r=await app.webhook([],{raw:JSON.stringify({object:'instagram',entry})});
+      assert.equal(r.status,200);
+    };
+    await batch('proof');
+    for(const name of ['first','second']){
+      const a=await read(name);
+      assert.equal(a.setup.ready,true);
+      await automation(app,{trigger:'default',greeting:name,cards:[card()]});
+    }
+    app.graph.clear();
+    await batch('proof');
+    assert.equal(app.graph.calls.length,0);
+    await batch('same-mid');
+    await batch('same-mid');
+    const calls=app.graph.calls.filter(c=>c.path.endsWith('/messages'));
+    assert.equal(calls.length,4);
+    const urls=[];
+    for(const [name,id] of [['first',IG],['second',other]]){
+      const sends=calls.filter(c=>c.path==='/v27.0/'+id+'/messages');
+      assert.equal(sends[0].auth,'Bearer unified-'+name);
+      assert.equal(greetingOf(sends[0]),name);
+      urls.push(new URL(sends[1].body.message.attachment.payload.elements[0].buttons[0].url).pathname);
+      assert.equal((await read(name)).report.events.length,1);
+    }
+    assert.notEqual(urls[0],urls[1]);
+    await app.fetch(urls[0]);
+    assert.equal((await read('first')).report.links[0].clicks,1);
+    assert.equal((await read('second')).report.links.length,0);
+  });
+  test('binds Page authorization to the correct inbox and requires a signed proof before publishing',async()=>{
+    const complete=await start('first','facebook');
+    assert.match(await complete('first','page','instagram'),/expired/);
+    assert.equal(await complete('first','page'),'/?channel=facebook&facebook=verify');
+    assert.match(await (await start('second','facebook'))('second','page'),/conflict/);
+    const ig=await read('first');
+    app.page=true;
+    try{
+      const fb=await read('first');
+      assert.equal(fb.setup.facebook,true);
+      assert.equal(fb.setup.username,'Blossom Store');
+      assert.notEqual(fb.items[0].id,ig.items[0].id);
+      assert.doesNotMatch(JSON.stringify(fb),/page-only-token|extended-user|page-user|floristfirst/);
+      assert.equal((await app.manage({action:'publish',id:fb.items[0].id,revision:fb.revision})).status,409);
+      const proof=app.dm('proof',{mid:'proof'});
+      assert.equal((await pageEvent(app,proof,{secret:'wrong'})).status,403);
+      assert.equal((await app.read()).setup.ready,false);
+      await pageEvent(app,proof);
+      assert.equal((await app.read()).setup.ready,true);
+    }finally{app.page=false}
+  });
+  test('Messenger uses only the Page token, suppresses duplicates, tracks clicks and pauses independently',async()=>{
+    app.page=true;
+    try{
+      await read('first');
+      const id=await automation(app,{trigger:'default',greeting:'Page only',cards:[card()]});
+      app.graph.clear();
+      const m=app.dm('hello',{mid:'same-mid',sender:777});
+      await pageEvent(app,app.dm('echo',{message:{is_echo:true}}));
+      await pageEvent(app,app.dm('stale',{timestamp:Date.now()-DAY}));
+      await pageEvent(app,m);
+      await pageEvent(app,m);
+      await pageEvent(app,app.dm('repeat',{sender:777}));
+      const calls=app.graph.messages();
+      assert.equal(calls.length,2);
+      for(const c of calls){
+        assert.equal(c.body.messaging_type,'RESPONSE');
+        assert.equal(c.auth,'Bearer page-only-token');
+        assert.equal(c.body.recipient.id,'777');
+      }
+      assert.equal(greetingOf(calls[0]),'Page only');
+      const gallery=calls[1].body.message.attachment.payload;
+      assert.equal(gallery.template_type,'generic');
+      await app.fetch(new URL(gallery.elements[0].buttons[0].url).pathname);
+      assert.equal((await app.read()).report.links[0].clicks,1);
+      await app.edit('pause',id);
+      await pageEvent(app,app.dm('paused'));
+      assert.equal(app.graph.messages().length,2);
+    }finally{app.page=false}
+    const ig=await read('first');
+    assert.equal(ig.report.links[0].clicks,1);
+    assert.ok(ig.items.some(a=>a.active));
+    assert.equal(ig.setup.username,'floristfirst');
+  });
+  test('a failed reconnect preserves an existing verified connection',async()=>{
+    assert.match(await (await start('first'))('first','fail-subscribe'),/failed/);
+    const {setup}=await read('first');
+    assert.equal(setup.username,'floristfirst');
+    assert.equal(setup.ready,true);
+  });
+  test('a late invalid-token error cannot overwrite a reconnect',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    const account=await db.prepare('SELECT id,config FROM members WHERE account=?').bind(IG).first();
+    const mock=app.graph.unified;
+    let replacement;
+    app.graph.unified=async call=>{
+      if(!call.path.endsWith('/messages'))return mock(call);
+      assert.match(await (await start('first'))('first','reconnected'),/verify/);
+      replacement=await db.prepare('SELECT config FROM members WHERE id=?').bind(account.id).first('config');
+      return Response.json({error:{code:190}},{status:400});
+    };
+    try{
+      await app.webhook([app.dm('hello')]);
+      assert.ok(replacement);
+      assert.equal((await db.prepare('SELECT config FROM members WHERE id=?').bind(account.id).first('config'))===replacement,true);
+      assert.equal((await read('first')).setup.username,'floristreconnected');
+    }finally{
+      app.graph.unified=mock;
+      await db.prepare('UPDATE members SET config=? WHERE id=?').bind(account.config,account.id).run();
+    }
+  });
+  test('scheduled recovery considers the oldest runnable job across workspaces',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    await db.exec("CREATE TRIGGER hold_work AFTER INSERT ON jobs BEGIN UPDATE jobs SET available=9999999999999 WHERE mid=NEW.mid; END;");
+    await app.webhook([app.dm('oldest')]);
+    await db.exec("DROP TRIGGER hold_work");
+    assert.equal(await db.prepare('SELECT COUNT(*) n FROM jobs').first('n'),1);
+    await db.exec("UPDATE jobs SET available=0,received=received-60000");
+    for(let i=0;i<6;i++)await db.prepare("INSERT INTO jobs VALUES(?,?,?,'test',0,?)").bind('new'+i,'unused',Date.now(),'!'+i).run();
+    const response=await app.fetch('/refresh',{headers:{authorization:'Bearer '+CRON_SECRET}});
+    assert.equal(response.status,200);
+    assert.equal(await db.prepare("SELECT COUNT(*) n FROM jobs WHERE mid NOT LIKE 'new%'").first('n'),0);
+    await db.exec("DELETE FROM jobs WHERE mid LIKE 'new%'");
+  });
+  test('erasure during delivery cannot recreate public links or webhook activity',async()=>{
+    const db=await app.mf.getD1Database('DB');
+    const id=await db.prepare('SELECT id FROM members WHERE account=?').bind(IG).first('id');
+    // Simulate workspace removal between loading a connection and accepting the webhook.
+    await db.exec("CREATE TRIGGER erase_inflight AFTER INSERT ON settings WHEN NEW.key='lastWebhook/"+id+"' BEGIN DELETE FROM members WHERE id='"+id+"'; DELETE FROM settings WHERE key=NEW.key; END;");
+    await app.webhook([app.dm('after erasure')]);
+    await db.exec("DROP TRIGGER erase_inflight");
+    assert.equal(await db.prepare('SELECT COUNT(*) n FROM members WHERE id=?').bind(id).first('n'),0);
+    await read('first');
+    assert.match(await (await start('first'))('first','first'),/verify/);
+    await app.webhook([app.dm('verify again')]);
+    await automation(app,{trigger:'default',cards:[card('New gallery','new-gallery')]});
+    await db.exec("CREATE TRIGGER remove_lease AFTER UPDATE OF available ON jobs BEGIN DELETE FROM jobs WHERE mid=NEW.mid; END;");
+    await app.webhook([app.dm('link after removal')]);
+    await db.exec("DROP TRIGGER remove_lease");
+    assert.equal(await db.prepare("SELECT COUNT(*) AS n FROM links WHERE url LIKE '%/new-gallery'").first('n'),0);
+  });
+  test('requires explicit confirmation and clears just the current workspace',async()=>{
+    const erase=confirmation=>app.fetch('/erase',{method:'POST',headers:{cookie:cookie('first'),origin:ORIGIN},body:new URLSearchParams({confirmation})});
+    assert.equal((await erase('')).status,400);
+    assert.equal((await erase('DELETE')).status,303);
+    assert.equal((await read('first')).report.events.length,0);
+    assert.equal((await read('second')).report.events.length,1);
+    app.page=true;
+    assert.equal((await read('first')).setup.username,undefined);
+    assert.equal((await read('first')).report.events.length,0);
   });
 });

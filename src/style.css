@@ -333,10 +333,58 @@ nav button svg {
   );
   color: white;
 }
-.ig svg {
+.ig svg,
+.fb svg {
   width: 22px;
   height: 22px;
   stroke-width: 2;
+}
+.fb {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: radial-gradient(circle at 20% 100%, #0a7cff 0%, #7a3dff 55%, #ff5c87 100%);
+  color: white;
+}
+.channels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 4px;
+  border-radius: 11px;
+  background: #ffffff08;
+  border: 1px solid var(--line);
+}
+.channels button {
+  min-height: 32px;
+  gap: 3px;
+  padding: 0 2px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--muted);
+}
+.channels button svg {
+  width: 15px;
+  height: 15px;
+}
+.channels button:hover {
+  color: var(--ink);
+}
+.channels button[aria-pressed='true'] {
+  background: #302642;
+  color: #c6aafd;
+}
+.channels.compact {
+  margin: 0;
+}
+.channels.compact button {
+  width: 34px;
+  padding: 0;
 }
 .toolbar {
   display: flex;
@@ -847,6 +895,11 @@ li::marker {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+@media (min-width: 1200px) and (max-width: 1350px) {
+  aside .channels button svg {
+    display: none;
   }
 }
 @media (max-width: 1350px) {
